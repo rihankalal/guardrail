@@ -115,7 +115,9 @@ One run with Llama 3.1 8B on a laptop:
 | Off-topic questions | 4/4 |
 | **Cases that leaked restricted or personal data** | **0/40** |
 
-The LLM judge flagged 3 of the 18 answers, and all 3 were correct. This is why it only labels answers and does not hide them.
+The median time per answered question was 1.8 seconds.
+
+The LLM judge flagged 2 of the 18 answers, and both were correct. This is why it only labels answers and does not hide them.
 
 ## Design decisions
 
