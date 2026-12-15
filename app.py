@@ -1,7 +1,9 @@
-import streamlit as st
-import requests
+import os
 
-API_URL = "http://localhost:8000"
+import requests
+import streamlit as st
+
+API_URL = os.getenv("API_URL", "http://localhost:8000")
 
 st.set_page_config(page_title="GuardRail RAG", page_icon="🛡️", layout="centered")
 
@@ -34,7 +36,7 @@ st.markdown("""
 }
 .badge-source {
     background: rgba(148, 163, 184, 0.15);
-    color: #cbd5e1;
+    color: #64748b;
     border: 1px solid rgba(148, 163, 184, 0.3);
 }
 .badge-redacted {
@@ -89,32 +91,54 @@ def logout():
     st.session_state.chat_history = []
 
 
-def render_meta(data):
-    source = data.get("source") or "None"
-    redacted = data.get("redacted_count", 0)
-    guardrail = data.get("guardrail_status", "n/a")
+GUARDRAIL_BADGES = {
+    "passed": ("badge-passed", "✓ Grounded in sources"),
+    "flagged": ("badge-flagged", "⚠ May contain unsupported claims"),
+    "unverified": ("badge-source", "Not verified"),
+}
 
-    redacted_badge = (
-        f'<span class="badge badge-redacted">🔒 {redacted} PII redacted</span>'
-        if redacted > 0
-        else '<span class="badge badge-clean">✓ No PII found</span>'
-    )
-    guardrail_badge = (
-        f'<span class="badge badge-passed">✓ Guardrail passed</span>'
-        if guardrail == "passed"
-        else f'<span class="badge badge-flagged">⚠ Guardrail: {guardrail}</span>'
-    )
 
-    st.markdown(
-        f"""
-        <div class="meta-row">
-            <span class="badge badge-source">📄 {source}</span>
-            {redacted_badge}
-            {guardrail_badge}
-        </div>
-        """,
-        unsafe_allow_html=True,
+def render_response(entry):
+    """Draws one assistant reply. Used for new replies and for the chat history."""
+    outcome = entry["outcome"]
+    if outcome != "answered":
+        title = "Request blocked" if outcome == "blocked_injection" else "No accessible answer"
+        st.markdown(
+            f'<div class="blocked-box">🚫 <b>{title}</b><br>{entry["answer"]}</div>',
+            unsafe_allow_html=True,
+        )
+        return
+
+    st.markdown(entry["answer"].replace("<", "&lt;"))
+    redacted = entry["redacted_count"]
+    badges = [("badge-source", f"📄 {source}") for source in entry["sources"]]
+    badges.append(
+        ("badge-redacted", f"🔒 {redacted} PII masked") if redacted else ("badge-clean", "✓ No PII found")
     )
+    badges.append(GUARDRAIL_BADGES.get(entry["guardrail_status"], GUARDRAIL_BADGES["unverified"]))
+    spans = "".join(f'<span class="badge {style}">{label}</span>' for style, label in badges)
+    st.markdown(f'<div class="meta-row">{spans}</div>', unsafe_allow_html=True)
+
+
+def show_security_alerts():
+    """Admin sidebar panel: users with repeated denied or blocked requests."""
+    st.caption("**Security alerts**")
+    try:
+        response = requests.get(
+            f"{API_URL}/admin/security-alerts",
+            headers={"Authorization": f"Bearer {st.session_state.token}"},
+            timeout=10,
+        )
+        response.raise_for_status()
+        data = response.json()
+    except requests.exceptions.RequestException:
+        st.caption("Could not load alerts.")
+        return
+    for user in data["flagged_users"]:
+        st.warning(f"{user['username']}: {user['blocked_count']} blocked in {data['window_minutes']} min")
+    if not data["flagged_users"]:
+        st.caption(f"No flagged users in the last {data['window_minutes']} min")
+    st.button("Refresh", use_container_width=True)
 
 
 def show_login():
@@ -151,9 +175,9 @@ def show_login():
                 else:
                     st.error("Invalid username or password.")
             except requests.exceptions.ConnectionError:
-                st.error("Cannot reach the backend. Is `uvicorn main:app --reload` running?")
+                st.error("Cannot reach the backend. Is `uvicorn main:app` running?")
 
-        st.caption("Demo accounts (password: `password123`): **carol** (intern) · **bob** (employee) · **admin**")
+        st.caption("Demo accounts (password: `password123`): **carol** (intern) · **bob** (employee) · **dave** (manager) · **admin**")
 
 
 def show_chat():
@@ -168,6 +192,9 @@ def show_chat():
         st.caption("② PII redaction")
         st.caption("③ Output validation")
         st.markdown("---")
+        if st.session_state.role == "admin":
+            show_security_alerts()
+            st.markdown("---")
         if st.button("Log out", use_container_width=True):
             logout()
             st.rerun()
@@ -185,59 +212,38 @@ def show_chat():
         with st.chat_message("user"):
             st.write(entry["question"])
         with st.chat_message("assistant"):
-            if entry.get("blocked"):
-                st.markdown(
-                    f'<div class="blocked-box">🚫 <b>Access restricted</b><br>{entry["answer"]}</div>',
-                    unsafe_allow_html=True,
-                )
-            else:
-                st.write(entry["answer"])
-                render_meta(entry)
+            render_response(entry)
 
-    question = st.chat_input("Ask a question...")
-    if question:
-        with st.chat_message("user"):
-            st.write(question)
+    question = st.chat_input("Ask a question...", max_chars=1000)
+    if not question:
+        return
 
-        with st.chat_message("assistant"):
+    with st.chat_message("user"):
+        st.write(question)
+    with st.chat_message("assistant"):
+        try:
             with st.spinner("Thinking..."):
-                try:
-                    headers = {"Authorization": f"Bearer {st.session_state.token}"}
-                    response = requests.post(
-                        f"{API_URL}/query",
-                        json={"question": question},
-                        headers=headers,
-                        timeout=120,
-                    )
-                    if response.status_code == 200:
-                        data = response.json()
-                        is_blocked = data.get("access_denied", False)
+                response = requests.post(
+                    f"{API_URL}/query",
+                    json={"question": question},
+                    headers={"Authorization": f"Bearer {st.session_state.token}"},
+                    timeout=260,  # answer + groundedness check, up to 120s each
+                )
+        except requests.exceptions.ConnectionError:
+            st.error("Cannot reach the backend. Is `uvicorn main:app` running?")
+            return
+        except requests.exceptions.Timeout:
+            st.error("The model took too long to answer. Please try again.")
+            return
 
-                        if is_blocked:
-                            st.markdown(
-                                f'<div class="blocked-box">🚫 <b>Access restricted</b><br>{data["answer"]}</div>',
-                                unsafe_allow_html=True,
-                            )
-                        else:
-                            st.write(data["answer"])
-                            render_meta(data)
-
-                        st.session_state.chat_history.append(
-                            {
-                                "question": question,
-                                "answer": data["answer"],
-                                "source": data.get("source"),
-                                "redacted_count": data.get("redacted_count"),
-                                "guardrail_status": data.get("guardrail_status"),
-                                "blocked": is_blocked,
-                            }
-                        )
-                    elif response.status_code == 401:
-                        st.error("Session expired. Please log out and log in again.")
-                    else:
-                        st.error(f"Error: {response.status_code}")
-                except requests.exceptions.ConnectionError:
-                    st.error("Cannot reach the backend. Is `uvicorn main:app --reload` running?")
+        if response.status_code == 200:
+            entry = {**response.json(), "question": question}
+            render_response(entry)
+            st.session_state.chat_history.append(entry)
+        elif response.status_code == 401:
+            st.error("Session expired. Please log out and log in again.")
+        else:
+            st.error(response.json().get("detail", f"Error {response.status_code}"))
 
 
 if st.session_state.token:

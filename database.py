@@ -1,24 +1,32 @@
-from sqlalchemy import create_engine, Column, Integer, String, Boolean, DateTime, Text
-from sqlalchemy.orm import declarative_base, sessionmaker
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
-DATABASE_URL = "sqlite:///./audit_log.db"
+from sqlalchemy import Boolean, Column, DateTime, Integer, String, Text, create_engine, func, inspect, or_, text
+from sqlalchemy.orm import declarative_base, sessionmaker
+
+from config import DATABASE_URL
 
 engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
 SessionLocal = sessionmaker(bind=engine)
 Base = declarative_base()
 
 
+def utc_now():
+    return datetime.now(timezone.utc).replace(tzinfo=None)  # SQLite stores naive datetimes
+
+
 class AuditLog(Base):
     __tablename__ = "audit_log"
 
     id = Column(Integer, primary_key=True, index=True)
-    timestamp = Column(DateTime, default=datetime.utcnow)
+    timestamp = Column(DateTime, default=utc_now)
     username = Column(String)
     role = Column(String)
-    question = Column(Text)
+    question = Column(Text)  # stored with PII already masked
+    # answered, not_found, blocked_injection or error
+    outcome = Column(String, nullable=True)
     retrieved_source = Column(String, nullable=True)
     retrieved_classification = Column(String, nullable=True)
+    # True when nothing the user may read answered it, but a restricted document matched better
     access_denied = Column(Boolean, default=False)
     redacted_count = Column(Integer, default=0)
     guardrail_status = Column(String, nullable=True)
@@ -27,72 +35,36 @@ class AuditLog(Base):
 
 def init_db():
     Base.metadata.create_all(bind=engine)
+    # Audit logs created by the first version have no "outcome" column
+    columns = [c["name"] for c in inspect(engine).get_columns("audit_log")]
+    if "outcome" not in columns:
+        with engine.begin() as connection:
+            connection.execute(text("ALTER TABLE audit_log ADD COLUMN outcome VARCHAR"))
 
 
-def log_query(
-    username: str,
-    role: str,
-    question: str,
-    retrieved_source: str = None,
-    retrieved_classification: str = None,
-    access_denied: bool = False,
-    redacted_count: int = 0,
-    guardrail_status: str = None,
-    answer_preview: str = None,
-):
-    session = SessionLocal()
-    try:
-        entry = AuditLog(
-            username=username,
-            role=role,
-            question=question,
-            retrieved_source=retrieved_source,
-            retrieved_classification=retrieved_classification,
-            access_denied=access_denied,
-            redacted_count=redacted_count,
-            guardrail_status=guardrail_status,
-            answer_preview=(answer_preview or "")[:200],
-        )
-        session.add(entry)
+def log_query(**fields):
+    with SessionLocal() as session:
+        session.add(AuditLog(**fields))
         session.commit()
-    finally:
-        session.close()
 
 
-def get_blocked_count_for_user(username: str, minutes: int = 5) -> int:
-    """Counts recent blocked attempts by this user — used for threshold flagging."""
-    from datetime import timedelta
-    session = SessionLocal()
-    try:
-        cutoff = datetime.utcnow() - timedelta(minutes=minutes)
-        count = (
-            session.query(AuditLog)
-            .filter(AuditLog.username == username)
-            .filter(AuditLog.access_denied == True)
-            .filter(AuditLog.timestamp >= cutoff)
-            .count()
-        )
-        return count
-    finally:
-        session.close()
+def _recent_security_events(session, columns, minutes):
+    return (
+        session.query(*columns)
+        .filter(or_(AuditLog.access_denied.is_(True), AuditLog.outcome == "blocked_injection"))
+        .filter(AuditLog.timestamp >= utc_now() - timedelta(minutes=minutes))
+    )
 
 
 def get_all_flagged_users(minutes: int = 5, threshold: int = 3):
-    """Returns a list of (username, blocked_count) for anyone over the threshold recently."""
-    from datetime import timedelta
-    from sqlalchemy import func
-
-    session = SessionLocal()
-    try:
-        cutoff = datetime.utcnow() - timedelta(minutes=minutes)
-        results = (
-            session.query(AuditLog.username, func.count(AuditLog.id).label("blocked_count"))
-            .filter(AuditLog.access_denied == True)
-            .filter(AuditLog.timestamp >= cutoff)
+    """Users with repeated denied or blocked requests in the recent window."""
+    with SessionLocal() as session:
+        rows = (
+            _recent_security_events(
+                session, [AuditLog.username, func.count(AuditLog.id).label("blocked_count")], minutes
+            )
             .group_by(AuditLog.username)
             .having(func.count(AuditLog.id) >= threshold)
             .all()
         )
-        return [{"username": r.username, "blocked_count": r.blocked_count} for r in results]
-    finally:
-        session.close()
+        return [{"username": r.username, "blocked_count": r.blocked_count} for r in rows]

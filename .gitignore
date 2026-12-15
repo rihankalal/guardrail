@@ -1,9 +1,8 @@
-cd C:\guardrail-rag-solo
-@"
 venv/
 __pycache__/
 *.pyc
+.pytest_cache/
+.env
 audit_log.db
 audit_log_export.xlsx
-.env
-"@ | Out-File -FilePath .gitignore -Encoding utf8
+evaluation_results.json
