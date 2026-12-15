@@ -15,8 +15,10 @@ if len(SECRET_KEY) < 32:
 QDRANT_API_KEY = os.getenv("QDRANT_API_KEY") or None
 
 # --- Services ---
-QDRANT_URL = os.getenv("QDRANT_URL", "http://localhost:6333")
-OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
+# 127.0.0.1 and not "localhost": Windows tries IPv6 first for localhost, which can add
+# about two seconds to every new connection
+QDRANT_URL = os.getenv("QDRANT_URL", "http://127.0.0.1:6333")
+OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.1:8b-instruct-q4_K_M")
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./audit_log.db")
 

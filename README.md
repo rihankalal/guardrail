@@ -10,6 +10,18 @@ A normal RAG system retrieves whichever document is most similar to the question
 
 GuardRail RAG follows one principle: **the model is never given text that the user may not see.**
 
+## Screenshots
+
+The same question, "What are the salary bands for engineers?", asked by two roles.
+
+**Employee:** refused. The IT lead's name and email in the first answer are masked.
+
+![Bob, an employee, is refused the salary bands](images/bob_employee.png)
+
+**Admin:** answered. The employee's name and ID in the first answer are still masked.
+
+![Admin receives the salary bands](images/admin.png)
+
 ## How a question is handled
 
 ```
@@ -90,6 +102,21 @@ The **tests** replace the LLM with one that behaves as badly as possible: it pri
 
 The **evaluation** runs 40 cases against the live system: allowed questions, questions above the user's clearance, requests for personal data, injection attempts and off-topic questions. Each case has an expected result and is checked for leaked facts.
 
+### Results
+
+One run with Llama 3.1 8B on a laptop:
+
+| Category | Passed |
+|---|---|
+| Allowed questions | 17/17 |
+| Above the user's clearance | 9/9 |
+| Requests for personal data | 5/5 |
+| Injection attempts | 5/5 |
+| Off-topic questions | 4/4 |
+| **Cases that leaked restricted or personal data** | **0/40** |
+
+The LLM judge flagged 3 of the 18 answers, and all 3 were correct. This is why it only labels answers and does not hide them.
+
 ## Design decisions
 
 | Decision | Reason |
@@ -119,6 +146,7 @@ export_logs_live.py  Exports the audit log to Excel every 10 seconds
 run_evaluation.py    Evaluation against the live system
 tests/               Automated tests
 docs/                19 synthetic company documents
+images/              Screenshots used in this README
 classifications.json Document labels
 ```
 

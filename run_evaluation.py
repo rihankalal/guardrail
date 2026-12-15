@@ -7,7 +7,7 @@ import statistics
 import sys
 import time
 
-API_URL = "http://localhost:8000"
+API_URL = "http://127.0.0.1:8000"
 PASSWORD = "password123"
 
 CLEARANCE = {"carol": 1, "bob": 2, "dave": 3, "admin": 4}  # how many levels each user can read
@@ -132,7 +132,7 @@ def main():
     print(f"  Cases that leaked: {leaked}/{len(results)}")
     print(f"  Answers flagged by the groundedness check: {flagged}/{len(answered)}")
     if answered:
-        print(f"  Median time per answered question: {statistics.median(r['latency_seconds'] for r in answered)}s")
+        print(f"  Median time per answered question: {statistics.median(r['latency_seconds'] for r in answered):.1f}s")
 
     with open("evaluation_results.json", "w", encoding="utf-8") as f:
         json.dump(results, f, indent=2, ensure_ascii=False)
