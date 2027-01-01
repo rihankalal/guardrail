@@ -1,6 +1,6 @@
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import Boolean, Column, DateTime, Integer, String, Text, create_engine, func, inspect, or_, text
+from sqlalchemy import Boolean, Column, DateTime, Float, Integer, String, Text, create_engine, func, inspect, or_, text
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 from config import DATABASE_URL
@@ -21,8 +21,9 @@ class AuditLog(Base):
     timestamp = Column(DateTime, default=utc_now)
     username = Column(String)
     role = Column(String)
+    session_id = Column(String, nullable=True)  # same value as in login_log
     question = Column(Text)  # stored with PII already masked
-    # answered, not_found, blocked_injection or error
+    # answered, not_found, blocked_injection, rate_limited or error
     outcome = Column(String, nullable=True)
     retrieved_source = Column(String, nullable=True)
     retrieved_classification = Column(String, nullable=True)
@@ -31,21 +32,68 @@ class AuditLog(Base):
     redacted_count = Column(Integer, default=0)
     guardrail_status = Column(String, nullable=True)
     answer_preview = Column(Text, nullable=True)
+    # Recorded for every question, so near misses below the block limit are visible too
+    injection_score = Column(Float, nullable=True)
+    injection_patterns = Column(String, nullable=True)  # comma-separated pattern names
+
+
+class LoginLog(Base):
+    """Every login attempt. The password is never stored."""
+
+    __tablename__ = "login_log"
+
+    id = Column(Integer, primary_key=True, index=True)
+    timestamp = Column(DateTime, default=utc_now)
+    username = Column(String)  # as typed, so it may not exist
+    outcome = Column(String)  # success, failed, rate_limited or error
+    role = Column(String, nullable=True)
+    session_id = Column(String, nullable=True)  # only on success
+    client_address = Column(String, nullable=True)
+
+
+class DocumentAlert(Base):
+    """A document that contains instructions for the model. Someone may have planted it."""
+
+    __tablename__ = "document_alerts"
+
+    id = Column(Integer, primary_key=True, index=True)
+    timestamp = Column(DateTime, default=utc_now)
+    source = Column(String)  # file name
+    classification = Column(String)
+    injection_score = Column(Float)
+    injection_patterns = Column(String)
+    found_during = Column(String)  # ingest, or query if it was left out of an answer
+    username = Column(String, nullable=True)  # whose question matched it, for query
+    session_id = Column(String, nullable=True)
 
 
 def init_db():
     Base.metadata.create_all(bind=engine)
-    # Audit logs created by the first version have no "outcome" column
-    columns = [c["name"] for c in inspect(engine).get_columns("audit_log")]
-    if "outcome" not in columns:
-        with engine.begin() as connection:
-            connection.execute(text("ALTER TABLE audit_log ADD COLUMN outcome VARCHAR"))
+    # Audit logs created by earlier versions lack the newer columns
+    existing = {c["name"] for c in inspect(engine).get_columns("audit_log")}
+    missing = [c for c in AuditLog.__table__.columns if c.name not in existing]
+    with engine.begin() as connection:
+        for column in missing:
+            column_type = column.type.compile(engine.dialect)
+            connection.execute(text(f"ALTER TABLE audit_log ADD COLUMN {column.name} {column_type}"))
+
+
+def _save(record):
+    with SessionLocal() as session:
+        session.add(record)
+        session.commit()
 
 
 def log_query(**fields):
-    with SessionLocal() as session:
-        session.add(AuditLog(**fields))
-        session.commit()
+    _save(AuditLog(**fields))
+
+
+def log_login(**fields):
+    _save(LoginLog(**fields))
+
+
+def log_document_alert(**fields):
+    _save(DocumentAlert(**fields))
 
 
 def _recent_security_events(session, columns, minutes):

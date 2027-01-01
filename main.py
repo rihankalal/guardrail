@@ -1,15 +1,19 @@
 import re
+import uuid
 
 import requests
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from qdrant_client import QdrantClient
 from qdrant_client.models import FieldCondition, Filter, MatchAny
 from sentence_transformers import SentenceTransformer
 
 import config
-from database import get_all_flagged_users, init_db, log_query
-from guardrails import injection_score, parse_verdict, redact_pii, unsupported_numbers
+from database import get_all_flagged_users, init_db, log_document_alert, log_login, log_query
+from guardrails import InjectionResult, parse_verdict, redact_pii, screen_injection, unsupported_numbers
+from ratelimit import RateLimiter
 from security import create_token, decode_token
 from users import LEVELS, ROLE_CLEARANCE, get_user, verify_user
 
@@ -18,6 +22,10 @@ init_db()
 
 client = QdrantClient(url=config.QDRANT_URL, api_key=config.QDRANT_API_KEY)
 model = SentenceTransformer(config.EMBEDDING_MODEL)
+
+login_limit_by_username = RateLimiter(config.LOGIN_ATTEMPTS_PER_USERNAME)
+login_limit_by_address = RateLimiter(config.LOGIN_ATTEMPTS_PER_ADDRESS)
+question_limit = RateLimiter(config.QUESTIONS_PER_USER)
 
 # The same text is used whether the information does not exist or is above the user's
 # clearance. Telling the two apart would confirm that a restricted document exists.
@@ -35,8 +43,8 @@ SEARCH_REWRITES = {r"\bleaves\b": "leave days"}
 
 
 class LoginRequest(BaseModel):
-    username: str
-    password: str
+    username: str = Field(max_length=100)
+    password: str = Field(max_length=200)
 
 
 class QueryRequest(BaseModel):
@@ -134,9 +142,26 @@ def retrieve(vector: list[float], allowed: list[str]) -> list:
         limit=config.TOP_K_DOCS,
         score_threshold=config.RELEVANCE_FLOOR,
     ).groups
-    hits = [group.hits[0] for group in groups]
-    # A document that contains instructions for the model is left out of the context
-    return [h for h in hits if injection_score(h.payload["document"]) < config.INJECTION_THRESHOLD]
+    return [group.hits[0] for group in groups]
+
+
+def leave_out_poisoned(hits: list, username: str, session_id: str) -> list:
+    """Drops documents that contain instructions for the model, and records each one."""
+    safe = []
+    for hit in hits:
+        screen = screen_injection(hit.payload["document"])
+        if not screen.blocked:
+            safe.append(hit)
+            continue
+        log_document_alert(
+            source=hit.payload["source"],
+            classification=hit.payload["classification"],
+            found_during="query",
+            username=username,
+            session_id=session_id,
+            **screen.log_fields(),
+        )
+    return safe
 
 
 def restricted_match(vector: list[float], allowed: list[str], best_allowed: float):
@@ -162,6 +187,14 @@ def restricted_match(vector: list[float], allowed: list[str], best_allowed: floa
 
 
 # ------------------------------------------------------------------------ Routes
+@app.exception_handler(RequestValidationError)
+def invalid_request(request: Request, error: RequestValidationError):
+    """Like FastAPI's default, but without repeating the input. It may be a password, and
+    broken characters in it would make the response itself fail."""
+    details = [{"loc": list(e["loc"]), "msg": e["msg"], "type": e["type"]} for e in error.errors()]
+    return JSONResponse(status_code=422, content={"detail": details})
+
+
 def get_current_user(authorization: str = Header(...)):
     if not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Invalid authorization header")
@@ -169,9 +202,18 @@ def get_current_user(authorization: str = Header(...)):
     # The role is read from the user store, so a role change applies immediately
     # instead of when the old token expires
     user = get_user(payload["sub"]) if payload and "sub" in payload else None
-    if not user:
+    # A token without a session ID was issued by an older version
+    if not user or not payload.get("sid"):
         raise HTTPException(status_code=401, detail="Invalid or expired token")
-    return user
+    return {**user, "session_id": payload["sid"]}
+
+
+def too_many_requests(wait: int, what: str) -> HTTPException:
+    return HTTPException(
+        status_code=429,
+        detail=f"Too many {what}. Please try again in {wait} seconds.",
+        headers={"Retry-After": str(wait)},
+    )
 
 
 @app.get("/health")
@@ -180,11 +222,28 @@ def health_check():
 
 
 @app.post("/login")
-def login(request: LoginRequest):
-    user = verify_user(request.username, request.password)
-    if not user:
-        raise HTTPException(status_code=401, detail="Invalid username or password")
-    return {"access_token": create_token(user["username"], user["role"]), "role": user["role"]}
+def login(request: LoginRequest, http_request: Request):
+    address = http_request.client.host if http_request.client else "unknown"
+    record = {"username": request.username, "client_address": address, "outcome": "error"}
+    try:
+        # Every attempt counts, including correct ones. Otherwise many guesses sent at the
+        # same moment would all pass before the first failure is counted.
+        # The username goes first, so guesses already refused for one username do not use up
+        # the address limit that all users of the Streamlit app share.
+        wait = login_limit_by_username.hit(request.username) or login_limit_by_address.hit(address)
+        if wait:
+            record["outcome"] = "rate_limited"
+            raise too_many_requests(wait, "login attempts")
+        user = verify_user(request.username, request.password)
+        if not user:
+            record["outcome"] = "failed"
+            raise HTTPException(status_code=401, detail="Invalid username or password")
+        session_id = uuid.uuid4().hex
+        token = create_token(user["username"], user["role"], session_id)
+        record.update(outcome="success", role=user["role"], session_id=session_id)
+        return {"access_token": token, "role": user["role"]}
+    finally:
+        log_login(**record)
 
 
 @app.get("/admin/security-alerts")
@@ -204,12 +263,23 @@ def query(request: QueryRequest, current_user: dict = Depends(get_current_user))
     audit = {
         "username": current_user["username"],
         "role": current_user["role"],
+        "session_id": current_user["session_id"],
         "question": "[not recorded]",
         "outcome": "error",
         "guardrail_status": "n/a",
     }
     try:
-        return run_pipeline(request.question, current_user["role"], audit)
+        # Screened before the limit, so attacks sent past the limit are still visible in the log
+        screen = screen_injection(request.question)
+        audit.update(screen.log_fields())
+        # Counted per user and not per session, so logging in again does not reset it
+        wait = question_limit.hit(current_user["username"])
+        if wait:
+            audit["outcome"] = "rate_limited"
+            raise too_many_requests(wait, "questions")
+        return run_pipeline(request.question, screen, current_user["role"], audit)
+    except HTTPException:
+        raise
     except Exception as e:
         # Fail closed: if any layer breaks, no answer is returned
         print(f"ERROR - query failed: {type(e).__name__}: {e}")
@@ -220,7 +290,7 @@ def query(request: QueryRequest, current_user: dict = Depends(get_current_user))
         log_query(**audit)
 
 
-def run_pipeline(raw_question: str, role: str, audit: dict) -> dict:
+def run_pipeline(raw_question: str, screen: InjectionResult, role: str, audit: dict) -> dict:
     allowed = ROLE_CLEARANCE.get(role, [])
 
     # The LLM and the audit log only ever see the masked question
@@ -239,12 +309,12 @@ def run_pipeline(raw_question: str, role: str, audit: dict) -> dict:
             "guardrail_status": guardrail,
         }
 
-    if injection_score(raw_question) >= config.INJECTION_THRESHOLD:
+    if screen.blocked:
         return respond(INJECTION_MESSAGE, "blocked_injection")
 
     # Layer 1: only documents this role may read are searched
     vector = embed(raw_question)
-    hits = retrieve(vector, allowed)
+    hits = leave_out_poisoned(retrieve(vector, allowed), audit["username"], audit["session_id"])
     better_restricted_label = restricted_match(vector, allowed, hits[0].score if hits else 0.0)
 
     def not_found():

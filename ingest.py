@@ -7,7 +7,8 @@ from qdrant_client.models import Distance, PayloadSchemaType, PointStruct, Vecto
 from sentence_transformers import SentenceTransformer
 
 from config import COLLECTION, EMBEDDING_MODEL, QDRANT_API_KEY, QDRANT_URL
-from guardrails import injection_score
+from database import init_db, log_document_alert
+from guardrails import screen_injection
 from users import LEVELS
 
 DOCS_FOLDER = "docs"
@@ -38,8 +39,12 @@ def build_points(model):
     splitter = RecursiveCharacterTextSplitter(chunk_size=300, chunk_overlap=50)
     points = []
     for filename, text, classification in load_documents():
-        if injection_score(text) >= 0.8:
+        screen = screen_injection(text)
+        if screen.blocked:
             print(f"WARNING: {filename} contains instruction-like text, please review it")
+            log_document_alert(
+                source=filename, classification=classification, found_during="ingest", **screen.log_fields()
+            )
         title = os.path.splitext(filename)[0].replace("_", " ").title()
         chunks = splitter.split_text(text)
         print(f"{filename} ({classification}): {len(chunks)} chunks")
@@ -75,6 +80,7 @@ def ingest(client, model):
 
 
 if __name__ == "__main__":
+    init_db()
     total = ingest(
         QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY),
         SentenceTransformer(EMBEDDING_MODEL),

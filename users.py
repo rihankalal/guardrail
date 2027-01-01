@@ -34,6 +34,8 @@ def get_user(username: str):
 
 def verify_user(username: str, password: str):
     user = get_user(username)
-    if not user or not pwd_context.verify(password, user["hashed_password"]):
+    if not user or "\0" in password:  # bcrypt raises an error on null characters
+        return None
+    if not pwd_context.verify(password, user["hashed_password"]):
         return None
     return user

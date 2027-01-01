@@ -172,6 +172,8 @@ def show_login():
                     st.session_state.role = data["role"]
                     st.session_state.username = username
                     st.rerun()
+                elif response.status_code == 429:
+                    st.error(response.json()["detail"])
                 else:
                     st.error("Invalid username or password.")
             except requests.exceptions.ConnectionError:

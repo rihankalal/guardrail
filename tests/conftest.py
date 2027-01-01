@@ -14,7 +14,7 @@ qdrant_client.QdrantClient = lambda *args, **kwargs: memory_client
 from fastapi.testclient import TestClient
 
 import main
-from database import AuditLog, SessionLocal
+from database import AuditLog, DocumentAlert, LoginLog, SessionLocal
 from ingest import ingest
 
 ingest(memory_client, main.model)
@@ -47,8 +47,11 @@ def llm(monkeypatch):
 @pytest.fixture
 def api():
     with SessionLocal() as session:
-        session.query(AuditLog).delete()
+        for table in (AuditLog, LoginLog, DocumentAlert):
+            session.query(table).delete()
         session.commit()
+    for limiter in (main.login_limit_by_username, main.login_limit_by_address, main.question_limit):
+        limiter.reset()
     return TestClient(main.app)
 
 
@@ -58,6 +61,15 @@ def ask(api, llm):
         token = api.post("/login", json={"username": user, "password": "password123"}).json()["access_token"]
         return api.post("/query", json={"question": question}, headers={"Authorization": f"Bearer {token}"})
     return _ask
+
+
+@pytest.fixture
+def rows():
+    """All rows of one table, oldest first."""
+    def _rows(table):
+        with SessionLocal() as session:
+            return session.query(table).order_by(table.id).all()
+    return _rows
 
 
 @pytest.fixture

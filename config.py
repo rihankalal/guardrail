@@ -42,6 +42,13 @@ PII_ALLOW_LIST = [
     "security-incident@guardrailcorp.com",
 ]
 
+# --- Rate limits, per minute ---
+LOGIN_ATTEMPTS_PER_USERNAME = int(os.getenv("LOGIN_ATTEMPTS_PER_USERNAME", "5"))
+# Catches one password tried on many usernames. It is higher because everyone who uses the
+# Streamlit app shares its address.
+LOGIN_ATTEMPTS_PER_ADDRESS = int(os.getenv("LOGIN_ATTEMPTS_PER_ADDRESS", "30"))
+QUESTIONS_PER_USER = int(os.getenv("QUESTIONS_PER_USER", "20"))
+
 # --- Security alerts ---
 FLAG_THRESHOLD = 3
 FLAG_WINDOW_MINUTES = 5
